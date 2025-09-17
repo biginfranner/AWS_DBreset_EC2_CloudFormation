@@ -1,0 +1,2 @@
+# AWS_DBreset_EC2_CloudFormation
+AWSのCloudFormatinを使って、Zabbix監視用DBを設定するためのEC2を含むStackを作りました。
