@@ -1,0 +1,313 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Zabbix DB Setup Test Stack
+
+Parameters:
+  ZabbixDBName:
+    Type: String
+    Default: zabbix
+  
+  ZabbixDBAdminUsername:
+    Type: String
+    Default: admin
+  ZabbixDBAdminPassword:
+    Type: String
+    NoEcho: true
+
+ # Amazon Linux 2023 AMI
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+
+Resources:
+  # VPC & Subnets
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: WebSystemVPC
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+  AttachGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: ap-northeast-1a
+      MapPublicIpOnLaunch: true
+
+  PublicSubnetC:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: ap-northeast-1c
+      MapPublicIpOnLaunch: true
+
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.10.0/24
+      AvailabilityZone: ap-northeast-1a
+
+  PrivateSubnetC:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.11.0/24
+      AvailabilityZone: ap-northeast-1c
+
+  ElasticIP:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+
+  # Route Tables
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetARouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnetCRouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetC
+      RouteTableId: !Ref PublicRouteTable
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+
+  PrivateSubnetARouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetA
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnetCRouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetC
+      RouteTableId: !Ref PrivateRouteTable
+
+    #SG
+  ZabbixDBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Zabbix DB Subnet Group
+      SubnetIds:
+        - !Ref PrivateSubnetA
+        - !Ref PrivateSubnetC
+
+  ZabbixDBSetupEC2SG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Zabbix Init EC2 Security Group
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: ZabbixDBSetupEC2SG
+
+  ZabbixRDSSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Zabbix RDS Security Group
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref ZabbixDBSetupEC2SG
+      Tags:
+        - Key: Name
+          Value: ZabbixRDSSG
+   #RDS
+  ZabbixDBParameterGroup:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      Description: "Zabbix RDS parameter group"
+      Family: mysql8.0   # RDS のデフォルトは 8.0 系なのでこれでOK
+      Parameters:
+        log_bin_trust_function_creators: "1"
+
+  ZabbixRDS:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBInstanceIdentifier: zabbix-db
+      AllocatedStorage: 20
+      DBInstanceClass: db.t3.micro
+      Engine: mysql
+      MasterUsername: !Ref ZabbixDBAdminUsername
+      MasterUserPassword: !Ref ZabbixDBAdminPassword
+      DBName: !Ref ZabbixDBName
+      PubliclyAccessible: false
+      VPCSecurityGroups:
+       - !Ref ZabbixRDSSG
+      DBSubnetGroupName: !Ref ZabbixDBSubnetGroup
+      DBParameterGroupName: !Ref ZabbixDBParameterGroup
+
+
+   # RDS初期化用EC2（IAMロール）
+   #cfn-signal コマンドの実行時、内部で cloudformation:SignalResource API を呼び出す。
+   #権限がなければ AccessDenied になり、CloudFormationはシグナルを受け取れない。
+  ZabbixDBSetupEC2Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: 2012-10-17
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      Path: /
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: AllowCFNSignal
+          PolicyDocument:
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cloudformation:SignalResource
+                Resource: "*"
+                
+  ZabbixDBSetupEC2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref ZabbixDBSetupEC2Role
+
+  DBSetupInstance:
+    Type: AWS::EC2::Instance
+    DependsOn: ZabbixRDS
+    CreationPolicy:
+      ResourceSignal:
+        Count: 1
+        Timeout: PT30M
+    Properties:
+      InstanceType: t3.micro
+      SubnetId: !Ref PublicSubnetA
+      SecurityGroupIds:
+        - !Ref ZabbixDBSetupEC2SG
+      IamInstanceProfile: !Ref ZabbixDBSetupEC2InstanceProfile
+      InstanceInitiatedShutdownBehavior: terminate
+      ImageId: !Ref LatestAmiId
+      Tags:
+        - Key: Name
+          Value: ZabbixDBSetupEC2
+      UserData:
+        Fn::Base64: !Sub |
+            #!/bin/bash
+            dnf update -y
+            set -xe
+            dnf install -y mariadb105
+
+            #=====================================================
+            # DB情報を変数化（CloudFormationで展開される）
+            #=====================================================
+            RDS_HOST="${ZabbixRDS.Endpoint.Address}"
+            DB_ADMIN="${ZabbixDBAdminUsername}"
+            DB_ADMIN_PASS="${ZabbixDBAdminPassword}"
+            REGION=${AWS::Region}
+
+
+            # 永続化してログイン後も参照できるようにする
+            echo "export RDS_HOST=$RDS_HOST" >> /etc/profile.d/zabbix_env.sh
+            echo "export DB_ADMIN=$DB_ADMIN" >> /etc/profile.d/zabbix_env.sh
+            echo "export DB_ADMIN_PASS=$DB_ADMIN_PASS" >> /etc/profile.d/zabbix_env.sh
+
+            # デバッグ用ログ
+            echo "RDS_HOST=$RDS_HOST" > /home/ec2-user/rds_info.txt
+            echo "DB_ADMIN=$DB_ADMIN" >> /home/ec2-user/rds_info.txt
+
+
+            # SQLファイル作成
+            cat <<EOF > /tmp/create.sql
+            CREATE DATABASE IF NOT EXISTS zabbix CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
+            EOF
+
+            
+            mysql -h "$RDS_HOST" -u "$DB_ADMIN" -p"$DB_ADMIN_PASS" < /tmp/create.sql
+
+
+            # Zabbix 初期スキーマ投入
+            rpm -Uvh https://repo.zabbix.com/zabbix/7.4/release/amazonlinux/2023/noarch/zabbix-release-latest.amzn2023.noarch.rpm
+            dnf clean all
+            dnf install -y zabbix-server-mysql
+            dnf install -y zabbix-sql-scripts
+
+
+            # QL を実行して Zabbix の初期テーブルやデータを作成
+            # RDS に DB (zabbix) とアプリ用ユーザー (zabbixuser) を作成
+            echo "Importing Zabbix initial schema..."
+            zcat /usr/share/zabbix/sql-scripts/mysql/server.sql.gz | mysql -h "$RDS_HOST" -u "$DB_ADMIN" -p"$DB_ADMIN_PASS" zabbix
+
+
+            sudo sed -i "s/^DBUser=.*/DBUser=$DB_ADMIN/" /etc/zabbix/zabbix_server.conf
+            sudo sed -i "s/^#\?DBPassword=.*/DBPassword=$DB_ADMIN_PASS/" /etc/zabbix/zabbix_server.conf
+            sudo sed -i "s/^\s*#\?\s*DBHost=.*/DBHost=$RDS_HOST/" /etc/zabbix/zabbix_server.conf
+
+
+
+            sleep 60
+            sudo systemctl enable zabbix-server
+            sudo systemctl start zabbix-server
+
+
+            # RDS接続を待機
+            for i in {1..10}; do
+              echo "Waiting for RDS to be available... attempt $i"
+              mysql -h "$RDS_HOST" -u "$DB_ADMIN" -p"$DB_ADMIN_PASS" -e "SELECT 1;" && break
+              sleep 60
+            done
+
+              #cfn-signal は 「UserDataの処理が終わったよ」という合図 をスタックに送る
+              #失敗シグナル送信
+            if [ "$i" -eq 10 ]; then
+              echo "RDS did not become ready in time"
+              /opt/aws/bin/cfn-signal --exit-code 1 --stack ${AWS::StackName} --resource DBSetupInstance --region ${AWS::Region}
+              exit 1
+            fi
+
+            echo "Zabbix DB initialization complete."
+
+              # --- RDS初期化が完了したら ---
+
+              # CloudFormationに「成功したよ」とシグナルを送る
+            /opt/aws/bin/cfn-signal --exit-code 0 --stack ${AWS::StackName} --resource DBSetupInstance --region ${AWS::Region}
+
+            sleep 60
+            shutdown -h now
+
+
+Outputs:
+  RDSHost:
+    Value: !GetAtt ZabbixRDS.Endpoint.Address
+    Description: RDS endpoint hostname
